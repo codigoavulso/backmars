@@ -1089,12 +1089,58 @@ def _message_dict(row: Any, *, include_private_project: bool = False) -> dict[st
         "senderId": int(row["sender_id"]),
         "recipientId": int(row["recipient_id"]),
         "body": str(row["body"] or ""),
+        "encryptedBody": row["encrypted_body"] if "encrypted_body" in row.keys() else None,
+        "pinLocked": bool(row["pin_locked"]) if "pin_locked" in row.keys() else False,
         "attachment": attachment,
         "expireAfterDays": row["expire_after_days"],
         "deleteAfterReadMinutes": row["delete_after_read_minutes"],
         "createdAt": row["created_at"],
         "readAt": row["read_at"],
         "expiresAt": row["expires_at"],
+    }
+
+
+def upsert_user_e2ee_key(user_id: int, public_key_jwk: str, fingerprint: str) -> dict[str, Any]:
+    now_iso = utc_now()
+    db = get_db()
+    db.execute(
+        """
+        INSERT INTO user_e2ee_keys (user_id, public_key_jwk, fingerprint, updated_at)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(user_id) DO UPDATE SET
+            public_key_jwk = excluded.public_key_jwk,
+            fingerprint = excluded.fingerprint,
+            updated_at = excluded.updated_at
+        """,
+        (int(user_id), public_key_jwk, fingerprint, now_iso),
+    )
+    db.commit()
+    return {
+        "userId": int(user_id),
+        "publicKeyJwk": json.loads(public_key_jwk),
+        "fingerprint": fingerprint,
+        "updatedAt": now_iso,
+    }
+
+
+def get_user_e2ee_key(user_id: int) -> dict[str, Any] | None:
+    row = get_db().execute(
+        "SELECT user_id, public_key_jwk, fingerprint, updated_at FROM user_e2ee_keys WHERE user_id = ?",
+        (int(user_id),),
+    ).fetchone()
+    if row is None:
+        return None
+    try:
+        jwk = json.loads(row["public_key_jwk"])
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(jwk, dict):
+        return None
+    return {
+        "userId": int(row["user_id"]),
+        "publicKeyJwk": jwk,
+        "fingerprint": str(row["fingerprint"]),
+        "updatedAt": str(row["updated_at"]),
     }
 
 
@@ -1159,6 +1205,8 @@ def create_direct_message(
     sender_id: int,
     recipient_id: int,
     body: str,
+    encrypted_body: str | None = None,
+    pin_locked: bool = False,
     attachment_kind: str = "none",
     attachment_payload: dict[str, Any] | None = None,
     expire_after_days: int | None = None,
@@ -1180,15 +1228,18 @@ def create_direct_message(
     cursor = db.execute(
         """
         INSERT INTO direct_messages (
-            sender_id, recipient_id, body, attachment_kind, attachment_json,
-            expire_after_days, delete_after_read_minutes, created_at, expires_at
+            sender_id, recipient_id, body, encrypted_body, pin_locked,
+            attachment_kind, attachment_json, expire_after_days,
+            delete_after_read_minutes, created_at, expires_at
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             sender_id,
             recipient_id,
-            body,
+            "" if encrypted_body else body,
+            encrypted_body,
+            1 if pin_locked else 0,
             attachment_kind,
             attachment_json,
             expire_after_days,

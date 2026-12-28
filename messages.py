@@ -10,11 +10,13 @@ from models import (
     create_direct_message,
     delete_direct_message,
     get_direct_message_attachment,
+    get_user_e2ee_key,
     list_conversation_messages,
     list_conversations_for_user,
     lookup_user_by_identifier,
     purge_expired_messages,
     record_and_check_message_rate_limit,
+    upsert_user_e2ee_key,
     utc_now,
 )
 from utils import current_user_id, json_error, login_required, valid_sqlite_id
@@ -112,6 +114,46 @@ def _normalize_attachment(raw: Any) -> tuple[str, dict[str, Any] | None]:
         }
 
     raise ValueError("Unsupported attachment kind.")
+
+
+@bp.put("/api/messages/keys/me")
+@login_required
+def publish_my_key() -> tuple[object, int]:
+    user_id = current_user_id() or 0
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return json_error("A JSON object is required.", 400)
+    jwk = data.get("publicKeyJwk")
+    if not isinstance(jwk, dict):
+        return json_error("A valid public JWK is required.", 400)
+    if "d" in jwk:
+        return json_error("Private keys must never be uploaded.", 400)
+    if jwk.get("kty") != "EC" or jwk.get("crv") != "P-256":
+        return json_error("Only ECDH P-256 public keys are supported.", 400)
+    x_val = jwk.get("x")
+    y_val = jwk.get("y")
+    if not isinstance(x_val, str) or not isinstance(y_val, str) or not x_val or not y_val:
+        return json_error("Invalid EC public key coordinates.", 400)
+    clean_jwk = {"kty": "EC", "crv": "P-256", "x": x_val, "y": y_val, "ext": True}
+    serialized = json.dumps(clean_jwk, sort_keys=True, separators=(",", ":"))
+    if len(serialized) > 1024:
+        return json_error("Public key is too large.", 400)
+    fingerprint = str(data.get("fingerprint") or "").strip()[:80]
+    if not fingerprint:
+        return json_error("Key fingerprint is required.", 400)
+    record = upsert_user_e2ee_key(user_id, serialized, fingerprint)
+    return jsonify({"key": record}), 200
+
+
+@bp.get("/api/messages/keys/<int:target_user_id>")
+@login_required
+def read_user_key(target_user_id: int) -> tuple[object, int]:
+    if not valid_sqlite_id(target_user_id):
+        return json_error("Key not found.", 404)
+    record = get_user_e2ee_key(target_user_id)
+    if record is None:
+        return json_error("Key not found.", 404)
+    return jsonify({"key": record}), 200
 
 
 @bp.get("/api/messages/users/lookup")
@@ -229,7 +271,20 @@ def send_message() -> tuple[object, int]:
     except ValueError as exc:
         return json_error(str(exc), 400)
 
-    if not body and attachment_kind == "none":
+    raw_encrypted = data.get("encryptedBody")
+    encrypted_body = None
+    if raw_encrypted is not None:
+        if isinstance(raw_encrypted, dict):
+            encrypted_body = json.dumps(raw_encrypted, ensure_ascii=False, separators=(",", ":"))
+        elif isinstance(raw_encrypted, str) and raw_encrypted.strip():
+            encrypted_body = raw_encrypted.strip()
+        else:
+            return json_error("Invalid encrypted message payload.", 400)
+        if len(encrypted_body.encode("utf-8")) > 1536 * 1024:
+            return json_error("Encrypted message exceeds size limit.", 400)
+    pin_locked = bool(data.get("pinLocked"))
+
+    if not body and not encrypted_body and attachment_kind == "none":
         return json_error("Write a message or attach a project before sending.", 400)
 
     max_per_hour = max(1, int(current_app.config["MESSAGE_MAX_PER_HOUR"]))
@@ -239,7 +294,9 @@ def send_message() -> tuple[object, int]:
     message = create_direct_message(
         sender_id=sender_id,
         recipient_id=int(recipient["id"]),
-        body=body,
+        body="" if encrypted_body else body,
+        encrypted_body=encrypted_body,
+        pin_locked=pin_locked,
         attachment_kind=attachment_kind,
         attachment_payload=attachment_payload,
         expire_after_days=expire_after_days,

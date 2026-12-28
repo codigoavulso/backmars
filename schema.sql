@@ -177,6 +177,8 @@ CREATE TABLE IF NOT EXISTS direct_messages (
     sender_id INTEGER NOT NULL,
     recipient_id INTEGER NOT NULL,
     body TEXT NOT NULL DEFAULT '',
+    encrypted_body TEXT,
+    pin_locked INTEGER NOT NULL DEFAULT 0,
     attachment_kind TEXT NOT NULL DEFAULT 'none'
         CHECK (attachment_kind IN ('none', 'public', 'example', 'private')),
     attachment_json TEXT,
@@ -189,6 +191,14 @@ CREATE TABLE IF NOT EXISTS direct_messages (
     deleted_by_recipient_at TEXT,
     FOREIGN KEY (sender_id) REFERENCES users(id) ON DELETE CASCADE,
     FOREIGN KEY (recipient_id) REFERENCES users(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS user_e2ee_keys (
+    user_id INTEGER PRIMARY KEY,
+    public_key_jwk TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 );
 
 CREATE INDEX IF NOT EXISTS idx_direct_messages_pair
