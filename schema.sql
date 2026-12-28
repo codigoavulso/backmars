@@ -26,6 +26,7 @@ CREATE TABLE IF NOT EXISTS oauth_flows (
     context TEXT NOT NULL DEFAULT 'public',
     session_version INTEGER,
     attempt_id INTEGER,
+    pending_code TEXT,
     expires_at INTEGER NOT NULL,
     consumed INTEGER NOT NULL DEFAULT 0
 );
@@ -170,3 +171,40 @@ CREATE TABLE IF NOT EXISTS publication_revisions (
 
 CREATE INDEX IF NOT EXISTS idx_publication_revisions_publication
 ON publication_revisions (publication_id, revision DESC);
+
+CREATE TABLE IF NOT EXISTS direct_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    sender_id INTEGER NOT NULL,
+    recipient_id INTEGER NOT NULL,
+    body TEXT NOT NULL DEFAULT '',
+    attachment_kind TEXT NOT NULL DEFAULT 'none'
+        CHECK (attachment_kind IN ('none', 'public', 'example', 'private')),
+    attachment_json TEXT,
+    expire_after_days INTEGER,
+    delete_after_read_minutes INTEGER,
+    created_at TEXT NOT NULL,
+    read_at TEXT,
+    expires_at TEXT,
+    deleted_by_sender_at TEXT,
+    deleted_by_recipient_at TEXT,
+    FOREIGN KEY (sender_id) REFERENCES users(id) ON DELETE CASCADE,
+    FOREIGN KEY (recipient_id) REFERENCES users(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_direct_messages_pair
+ON direct_messages (sender_id, recipient_id, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_direct_messages_recipient_unread
+ON direct_messages (recipient_id, read_at);
+
+CREATE INDEX IF NOT EXISTS idx_direct_messages_expires
+ON direct_messages (expires_at);
+
+CREATE TABLE IF NOT EXISTS message_attempts (
+    user_id INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_message_attempts_user_created
+ON message_attempts (user_id, created_at DESC);

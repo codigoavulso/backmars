@@ -51,10 +51,22 @@ def _int_from_aliases(*names: str, default: int) -> int:
 class Config:
     GOOGLE_CLIENT_ID = os.environ.get("BACKMARS_GOOGLE_CLIENT_ID", "")
     GOOGLE_CLIENT_SECRET = os.environ.get("BACKMARS_GOOGLE_CLIENT_SECRET", "")
+    GITHUB_CLIENT_ID = os.environ.get("BACKMARS_GITHUB_CLIENT_ID", "")
+    GITHUB_CLIENT_SECRET = os.environ.get("BACKMARS_GITHUB_CLIENT_SECRET", "")
+    MICROSOFT_CLIENT_ID = os.environ.get("BACKMARS_MICROSOFT_CLIENT_ID", "")
+    MICROSOFT_CLIENT_SECRET = os.environ.get("BACKMARS_MICROSOFT_CLIENT_SECRET", "")
+    MICROSOFT_TENANT = os.environ.get("BACKMARS_MICROSOFT_TENANT", "common").strip() or "common"
+    APPLE_CLIENT_ID = os.environ.get("BACKMARS_APPLE_CLIENT_ID", "")
+    APPLE_TEAM_ID = os.environ.get("BACKMARS_APPLE_TEAM_ID", "")
+    APPLE_KEY_ID = os.environ.get("BACKMARS_APPLE_KEY_ID", "")
+    APPLE_PRIVATE_KEY = os.environ.get("BACKMARS_APPLE_PRIVATE_KEY", "")
+    APPLE_PRIVATE_KEY_FILE = os.environ.get("BACKMARS_APPLE_PRIVATE_KEY_FILE", "")
     FACEBOOK_CLIENT_ID = os.environ.get("BACKMARS_FACEBOOK_CLIENT_ID", "")
     FACEBOOK_CLIENT_SECRET = os.environ.get("BACKMARS_FACEBOOK_CLIENT_SECRET", "")
     # Set explicitly to a supported Graph API version before enabling Facebook.
     FACEBOOK_API_VERSION = os.environ.get("BACKMARS_FACEBOOK_API_VERSION", "")
+    DISCORD_CLIENT_ID = os.environ.get("BACKMARS_DISCORD_CLIENT_ID", "")
+    DISCORD_CLIENT_SECRET = os.environ.get("BACKMARS_DISCORD_CLIENT_SECRET", "")
     OAUTH_CALLBACK_BASE = os.environ.get("BACKMARS_OAUTH_CALLBACK_BASE", "").rstrip("/")
     SECRET_KEY = os.environ.get("SECRET_KEY", DEV_SECRET_KEY)
     DATABASE = Path(
@@ -144,6 +156,15 @@ class Config:
     # snapshot can be opened by an unmodified client.
     PUBLICATION_MAX_TOTAL_BYTES = _int_from_env("BACKMARS_PUBLICATION_MAX_TOTAL_BYTES", 1024 * 1024)
     PUBLICATION_MAX_PATH_DEPTH = _int_from_env("BACKMARS_PUBLICATION_MAX_PATH_DEPTH", 8)
+
+    MESSAGE_MAX_BODY_LENGTH = _int_from_env("BACKMARS_MESSAGE_MAX_BODY_LENGTH", 1000)
+    MESSAGE_MIN_EXPIRE_DAYS = _int_from_env("BACKMARS_MESSAGE_MIN_EXPIRE_DAYS", 1)
+    MESSAGE_MAX_EXPIRE_DAYS = _int_from_env("BACKMARS_MESSAGE_MAX_EXPIRE_DAYS", 90)
+    MESSAGE_MIN_READ_DELETE_MINUTES = _int_from_env("BACKMARS_MESSAGE_MIN_READ_DELETE_MINUTES", 1)
+    MESSAGE_MAX_READ_DELETE_MINUTES = _int_from_env("BACKMARS_MESSAGE_MAX_READ_DELETE_MINUTES", 1440)
+    MESSAGE_MAX_PER_HOUR = _int_from_env("BACKMARS_MESSAGE_MAX_PER_HOUR", 60)
+    MESSAGE_PRIVATE_MAX_BYTES = _int_from_env("BACKMARS_MESSAGE_PRIVATE_MAX_BYTES", 1024 * 1024)
+    MESSAGE_PRIVATE_MAX_FILES = _int_from_env("BACKMARS_MESSAGE_PRIVATE_MAX_FILES", 128)
 
 
 class DevelopmentConfig(Config):

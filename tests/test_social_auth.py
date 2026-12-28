@@ -245,3 +245,94 @@ class SocialAuthTests(unittest.TestCase):
             get_db().execute("UPDATE users SET session_version=session_version+1"); get_db().commit()
         response = self.finish(state)
         self.assertIn("invalid_state", response.get_data(as_text=True))
+
+    def _provider_app(self, extra_config):
+        app = create_app({
+            "TESTING": True,
+            "DATABASE": Path(self.tmp.name) / f"{abs(hash(tuple(sorted(extra_config.items()))))}.sqlite3",
+            "SECRET_KEY": "test-session-secret",
+            "SESSION_COOKIE_SECURE": False,
+            "OAUTH_CALLBACK_BASE": "http://localhost:5000/api",
+            **extra_config,
+        })
+        return app, app.test_client()
+
+    def test_github_creates_account_from_primary_verified_email(self):
+        from unittest.mock import Mock
+        app, client = self._provider_app({"GITHUB_CLIENT_ID": "gh-id", "GITHUB_CLIENT_SECRET": "gh-secret"})
+        remote = app.extensions["social_login"]["oauth"].create_client("github")
+        start = client.post("/api/auth/github/start", json={}, headers=ORIGIN)
+        self.assertEqual(start.status_code, 200)
+        state = start.get_json()["state"]
+        user_res = Mock(status_code=200)
+        user_res.json.return_value = {"id": 98765}
+        emails_res = Mock(status_code=200)
+        emails_res.json.return_value = [
+            {"email": "old@example.com", "primary": False, "verified": True},
+            {"email": "octo@example.com", "primary": True, "verified": True},
+        ]
+        with patch.object(remote, "authorize_access_token", return_value={"access_token": "tok"}), \
+                patch.object(remote, "get", side_effect=[user_res, emails_res]):
+            res = client.get("/api/auth/github/callback", query_string={"state": state, "code": "c"})
+        self.assertIn('"status": "created"', res.get_data(as_text=True))
+        user = client.get("/api/me").get_json()["user"]
+        self.assertEqual(user["email"], "octo@example.com")
+        self.assertTrue(user["emailVerified"])
+
+    def test_microsoft_uses_oidc_userinfo_and_pkce(self):
+        from unittest.mock import Mock
+        app, client = self._provider_app({"MICROSOFT_CLIENT_ID": "ms-id", "MICROSOFT_CLIENT_SECRET": "ms-secret"})
+        remote = app.extensions["social_login"]["oauth"].create_client("microsoft")
+        start = client.post("/api/auth/microsoft/start", json={}, headers=ORIGIN).get_json()
+        self.assertIn("code_challenge=", start["url"])
+        oidc_res = Mock(status_code=200)
+        oidc_res.json.return_value = {"sub": "ms-sub-1", "email": "dev@example.com"}
+        with patch.object(remote, "authorize_access_token", return_value={"access_token": "tok"}), \
+                patch.object(remote, "get", return_value=oidc_res):
+            res = client.get("/api/auth/microsoft/callback", query_string={"state": start["state"], "code": "c"})
+        self.assertIn('"status": "created"', res.get_data(as_text=True))
+        self.assertTrue(client.get("/api/me").get_json()["user"]["emailVerified"])
+
+    def test_discord_requires_verified_email(self):
+        from unittest.mock import Mock
+        app, client = self._provider_app({"DISCORD_CLIENT_ID": "dc-id", "DISCORD_CLIENT_SECRET": "dc-secret"})
+        remote = app.extensions["social_login"]["oauth"].create_client("discord")
+        state = client.post("/api/auth/discord/start", json={}, headers=ORIGIN).get_json()["state"]
+        unverified = Mock(status_code=200)
+        unverified.json.return_value = {"id": "1234", "email": "dc@example.com", "verified": False}
+        with patch.object(remote, "authorize_access_token", return_value={"access_token": "tok"}), \
+                patch.object(remote, "get", return_value=unverified):
+            res = client.get("/api/auth/discord/callback", query_string={"state": state, "code": "c"})
+        self.assertIn("verified_email_required", res.get_data(as_text=True))
+        state2 = client.post("/api/auth/discord/start", json={}, headers=ORIGIN).get_json()["state"]
+        verified = Mock(status_code=200)
+        verified.json.return_value = {"id": "1234", "email": "dc@example.com", "verified": True}
+        with patch.object(remote, "authorize_access_token", return_value={"access_token": "tok"}), \
+                patch.object(remote, "get", return_value=verified):
+            res2 = client.get("/api/auth/discord/callback", query_string={"state": state2, "code": "c"})
+        self.assertIn('"status": "created"', res2.get_data(as_text=True))
+
+    def test_apple_form_post_bridges_to_get_callback(self):
+        app, client = self._provider_app({
+            "APPLE_CLIENT_ID": "com.example.webmars",
+            "APPLE_TEAM_ID": "TEAM123456",
+            "APPLE_KEY_ID": "KEY1234567",
+            "APPLE_PRIVATE_KEY": "fake-pem-for-mocked-secret",
+        })
+        remote = app.extensions["social_login"]["oauth"].create_client("apple")
+        with patch.object(remote, "load_server_metadata", return_value={"authorization_endpoint": "https://appleid.apple.com/auth/authorize"}):
+            start = client.post("/api/auth/apple/start", json={}, headers=ORIGIN)
+        self.assertEqual(start.status_code, 200)
+        state = start.get_json()["state"]
+        post_cb = client.post("/api/auth/apple/callback", data={"state": state, "code": "apple-code-1"})
+        self.assertEqual(post_cb.status_code, 303)
+        self.assertIn(f"/api/auth/apple/callback?state={state}", post_cb.headers["Location"])
+        with patch("social_auth._build_apple_client_secret", return_value="jwt-secret"), \
+                patch.object(remote, "authorize_access_token", return_value={
+                    "userinfo": {"sub": "apple-sub-1", "email": "apple@example.com", "email_verified": "true"}
+                }) as exchange:
+            get_cb = client.get("/api/auth/apple/callback", query_string={"state": state})
+        self.assertIn('"status": "created"', get_cb.get_data(as_text=True))
+        self.assertEqual(exchange.call_args.kwargs.get("code"), "apple-code-1")
+        self.assertEqual(exchange.call_args.kwargs.get("client_secret"), "jwt-secret")
+        self.assertTrue(client.get("/api/me").get_json()["user"]["emailVerified"])

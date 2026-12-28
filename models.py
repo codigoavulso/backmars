@@ -1043,3 +1043,299 @@ def purge_project(user_id: int, project_id: int, *, expected_etag: str) -> tuple
         return "stale", get_project(user_id, project_id, include_deleted=True)
     get_db().commit()
     return "deleted", None
+
+
+def _parse_iso_utc(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(value))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+
+
+def _format_attachment_summary(kind: str, raw_json: str | None) -> dict[str, Any] | None:
+    if kind == "none" or not raw_json:
+        return None
+    try:
+        data = json.loads(raw_json)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    if kind == "private":
+        return {
+            "kind": "private",
+            "name": str(data.get("name") or "project"),
+            "description": str(data.get("description") or ""),
+            "fileCount": int(data.get("fileCount") or 0),
+            "sizeBytes": int(data.get("sizeBytes") or 0),
+        }
+    return data
+
+
+def _message_dict(row: Any, *, include_private_project: bool = False) -> dict[str, Any]:
+    kind = str(row["attachment_kind"] or "none")
+    if include_private_project and kind == "private" and row["attachment_json"]:
+        try:
+            attachment = json.loads(row["attachment_json"])
+        except json.JSONDecodeError:
+            attachment = None
+    else:
+        attachment = _format_attachment_summary(kind, row["attachment_json"])
+    return {
+        "id": int(row["id"]),
+        "senderId": int(row["sender_id"]),
+        "recipientId": int(row["recipient_id"]),
+        "body": str(row["body"] or ""),
+        "attachment": attachment,
+        "expireAfterDays": row["expire_after_days"],
+        "deleteAfterReadMinutes": row["delete_after_read_minutes"],
+        "createdAt": row["created_at"],
+        "readAt": row["read_at"],
+        "expiresAt": row["expires_at"],
+    }
+
+
+def lookup_user_by_identifier(query: str) -> dict[str, Any] | None:
+    cleaned = str(query or "").strip()
+    if not cleaned:
+        return None
+    db = get_db()
+    if cleaned.startswith("#") and cleaned[1:].isdigit():
+        user_id = int(cleaned[1:])
+        row = db.execute("SELECT id, username FROM users WHERE id = ?", (user_id,)).fetchone()
+    elif cleaned.isdigit():
+        user_id = int(cleaned)
+        row = db.execute("SELECT id, username FROM users WHERE id = ?", (user_id,)).fetchone()
+    else:
+        username = cleaned[1:].strip() if cleaned.startswith("@") else cleaned
+        row = db.execute(
+            "SELECT id, username FROM users WHERE username = ? COLLATE NOCASE",
+            (username,),
+        ).fetchone()
+    if row is None:
+        return None
+    return {"id": int(row["id"]), "username": str(row["username"])}
+
+
+def purge_expired_messages() -> int:
+    now = utc_now()
+    db = get_db()
+    cursor = db.execute(
+        "DELETE FROM direct_messages WHERE expires_at IS NOT NULL AND expires_at <= ?",
+        (now,),
+    )
+    if cursor.rowcount:
+        db.commit()
+    return int(cursor.rowcount or 0)
+
+
+def record_and_check_message_rate_limit(user_id: int, max_per_hour: int) -> bool:
+    now_dt = datetime.now(timezone.utc).replace(microsecond=0)
+    cutoff = (now_dt - timedelta(hours=1)).isoformat()
+    db = get_db()
+    db.execute("DELETE FROM message_attempts WHERE created_at < ?", (cutoff,))
+    count = int(
+        db.execute(
+            "SELECT COUNT(*) FROM message_attempts WHERE user_id = ? AND created_at >= ?",
+            (user_id, cutoff),
+        ).fetchone()[0]
+    )
+    if count >= max_per_hour:
+        db.commit()
+        return False
+    db.execute(
+        "INSERT INTO message_attempts (user_id, created_at) VALUES (?, ?)",
+        (user_id, now_dt.isoformat()),
+    )
+    db.commit()
+    return True
+
+
+def create_direct_message(
+    *,
+    sender_id: int,
+    recipient_id: int,
+    body: str,
+    attachment_kind: str = "none",
+    attachment_payload: dict[str, Any] | None = None,
+    expire_after_days: int | None = None,
+    delete_after_read_minutes: int | None = None,
+) -> dict[str, Any]:
+    now_dt = datetime.now(timezone.utc).replace(microsecond=0)
+    now_iso = now_dt.isoformat()
+    expires_at = (
+        (now_dt + timedelta(days=int(expire_after_days))).isoformat()
+        if expire_after_days is not None
+        else None
+    )
+    attachment_json = (
+        json.dumps(attachment_payload, ensure_ascii=False, separators=(",", ":"))
+        if attachment_payload is not None and attachment_kind != "none"
+        else None
+    )
+    db = get_db()
+    cursor = db.execute(
+        """
+        INSERT INTO direct_messages (
+            sender_id, recipient_id, body, attachment_kind, attachment_json,
+            expire_after_days, delete_after_read_minutes, created_at, expires_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            sender_id,
+            recipient_id,
+            body,
+            attachment_kind,
+            attachment_json,
+            expire_after_days,
+            delete_after_read_minutes,
+            now_iso,
+            expires_at,
+        ),
+    )
+    db.commit()
+    row = db.execute("SELECT * FROM direct_messages WHERE id = ?", (int(cursor.lastrowid),)).fetchone()
+    return _message_dict(row)
+
+
+def list_conversations_for_user(user_id: int) -> list[dict[str, Any]]:
+    now = utc_now()
+    rows = get_db().execute(
+        """
+        SELECT * FROM direct_messages
+        WHERE (expires_at IS NULL OR expires_at > ?)
+          AND (
+              (sender_id = ? AND deleted_by_sender_at IS NULL)
+              OR (recipient_id = ? AND deleted_by_recipient_at IS NULL)
+          )
+        ORDER BY created_at DESC, id DESC
+        """,
+        (now, user_id, user_id),
+    ).fetchall()
+
+    conversations: dict[int, dict[str, Any]] = {}
+    for row in rows:
+        peer_id = int(row["recipient_id"]) if int(row["sender_id"]) == int(user_id) else int(row["sender_id"])
+        entry = conversations.get(peer_id)
+        if entry is None:
+            peer_row = get_db().execute("SELECT id, username FROM users WHERE id = ?", (peer_id,)).fetchone()
+            if peer_row is None:
+                continue
+            entry = {
+                "peer": {"id": int(peer_row["id"]), "username": str(peer_row["username"])},
+                "unreadCount": 0,
+                "lastMessage": _message_dict(row),
+            }
+            conversations[peer_id] = entry
+        if int(row["recipient_id"]) == int(user_id) and row["read_at"] is None:
+            entry["unreadCount"] += 1
+    return list(conversations.values())
+
+
+def list_conversation_messages(user_id: int, peer_id: int) -> tuple[list[dict[str, Any]], int]:
+    now_dt = datetime.now(timezone.utc).replace(microsecond=0)
+    now_iso = now_dt.isoformat()
+    db = get_db()
+
+    unread_rows = db.execute(
+        """
+        SELECT id, delete_after_read_minutes, expires_at FROM direct_messages
+        WHERE sender_id = ? AND recipient_id = ? AND read_at IS NULL
+          AND deleted_by_recipient_at IS NULL
+          AND (expires_at IS NULL OR expires_at > ?)
+        """,
+        (peer_id, user_id, now_iso),
+    ).fetchall()
+
+    marked_read = 0
+    for urow in unread_rows:
+        next_expires = urow["expires_at"]
+        burn_minutes = urow["delete_after_read_minutes"]
+        if burn_minutes is not None:
+            burn_deadline = now_dt + timedelta(minutes=int(burn_minutes))
+            existing_dt = _parse_iso_utc(next_expires)
+            if existing_dt is None or burn_deadline < existing_dt:
+                next_expires = burn_deadline.isoformat()
+        db.execute(
+            "UPDATE direct_messages SET read_at = ?, expires_at = ? WHERE id = ?",
+            (now_iso, next_expires, int(urow["id"])),
+        )
+        marked_read += 1
+    if marked_read:
+        db.commit()
+
+    rows = db.execute(
+        """
+        SELECT * FROM direct_messages
+        WHERE (expires_at IS NULL OR expires_at > ?)
+          AND (
+              (sender_id = ? AND recipient_id = ? AND deleted_by_sender_at IS NULL)
+              OR (sender_id = ? AND recipient_id = ? AND deleted_by_recipient_at IS NULL)
+          )
+        ORDER BY created_at ASC, id ASC
+        """,
+        (now_iso, user_id, peer_id, peer_id, user_id),
+    ).fetchall()
+    return [_message_dict(row) for row in rows], marked_read
+
+
+def get_direct_message_attachment(user_id: int, message_id: int) -> dict[str, Any] | None:
+    now_iso = utc_now()
+    row = get_db().execute(
+        """
+        SELECT attachment_kind, attachment_json FROM direct_messages
+        WHERE id = ?
+          AND (expires_at IS NULL OR expires_at > ?)
+          AND (
+              (sender_id = ? AND deleted_by_sender_at IS NULL)
+              OR (recipient_id = ? AND deleted_by_recipient_at IS NULL)
+          )
+        """,
+        (message_id, now_iso, user_id, user_id),
+    ).fetchone()
+    if row is None or row["attachment_kind"] == "none" or not row["attachment_json"]:
+        return None
+    try:
+        payload = json.loads(row["attachment_json"])
+    except json.JSONDecodeError:
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def delete_direct_message(user_id: int, message_id: int, *, for_everyone: bool = False) -> str:
+    db = get_db()
+    row = db.execute("SELECT * FROM direct_messages WHERE id = ?", (message_id,)).fetchone()
+    if row is None:
+        return "missing"
+    is_sender = int(row["sender_id"]) == int(user_id)
+    is_recipient = int(row["recipient_id"]) == int(user_id)
+    if not is_sender and not is_recipient:
+        return "missing"
+    if for_everyone:
+        if not is_sender:
+            return "forbidden"
+        db.execute("DELETE FROM direct_messages WHERE id = ?", (message_id,))
+        db.commit()
+        return "everyone"
+    now_iso = utc_now()
+    if is_sender:
+        db.execute(
+            "UPDATE direct_messages SET deleted_by_sender_at = ? WHERE id = ?",
+            (now_iso, message_id),
+        )
+    if is_recipient:
+        db.execute(
+            "UPDATE direct_messages SET deleted_by_recipient_at = ? WHERE id = ?",
+            (now_iso, message_id),
+        )
+    db.execute(
+        "DELETE FROM direct_messages WHERE id = ? "
+        "AND deleted_by_sender_at IS NOT NULL AND deleted_by_recipient_at IS NOT NULL",
+        (message_id,),
+    )
+    db.commit()
+    return "me"

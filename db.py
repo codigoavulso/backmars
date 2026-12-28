@@ -140,6 +140,7 @@ def ensure_database() -> None:
         _add_column_if_missing("projects", "deleted_at", "TEXT")
         _add_column_if_missing("oauth_flows", "context", "TEXT NOT NULL DEFAULT 'public'")
         _add_column_if_missing("oauth_flows", "attempt_id", "INTEGER")
+        _add_column_if_missing("oauth_flows", "pending_code", "TEXT")
         _add_column_if_missing(
             "publication_revisions", "metadata_json", "TEXT NOT NULL DEFAULT '{}'"
         )
@@ -175,6 +176,14 @@ def ensure_database() -> None:
         connection.execute(
             "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, datetime('now'))",
             (7,),
+        )
+        connection.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, datetime('now'))",
+            (8,),
+        )
+        connection.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, datetime('now'))",
+            (9,),
         )
         connection.commit()
     except Exception:

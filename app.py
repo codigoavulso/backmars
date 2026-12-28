@@ -13,6 +13,7 @@ from config import BASE_DIR, DEV_SECRET_KEY, DevelopmentConfig, ProductionConfig
 from db import ensure_database
 from db import init_app as init_db_app
 from mailer import mail_is_configured
+from messages import bp as messages_bp
 from projects import bp as projects_bp
 from publications import bp as publications_bp
 from version import APP_VERSION
@@ -140,6 +141,7 @@ def create_app(config_overrides: dict[str, Any] | None = None) -> Flask:
 
     init_db_app(app)
     app.register_blueprint(auth_bp)
+    app.register_blueprint(messages_bp)
     app.register_blueprint(projects_bp)
     app.register_blueprint(publications_bp)
 
@@ -173,6 +175,7 @@ def create_app(config_overrides: dict[str, Any] | None = None) -> Flask:
                 "projectsV2": True,
                 "publicPublicationFilters": True,
                 "publicPublicationRevisionListing": True,
+                "directMessaging": True,
             },
             "limits": {
                 "projectListMax": 100,
